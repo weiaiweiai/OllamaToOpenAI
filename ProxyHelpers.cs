@@ -10,6 +10,10 @@ using System.Runtime.CompilerServices;
 /// </summary>
 public static class ProxyHelpers
 {
+    private const string ReasoningEffortName = "reasoning_effort";
+    private const string HighestReasoningEffort = "xhigh";
+    private const string CopilotUserAgentProduct = "Copilot-OllamaToOpenAI";
+
     /// <summary>
     /// 读取原始请求体字节。
     /// </summary>
@@ -108,7 +112,7 @@ public static class ProxyHelpers
             while (!reader.EndOfStream && !cancellationToken.IsCancellationRequested)
             {
                 var line = await reader.ReadLineAsync(cancellationToken) ?? string.Empty;
-                LogText(logger, "OpenAI 原始流式输出", line);
+                LogText(logger, DateTime.Now.ToString()+ ":OpenAI 原始流式输出", line);
                 await context.Response.WriteAsync(line, cancellationToken);
                 await context.Response.WriteAsync("\n", cancellationToken);
                 await context.Response.Body.FlushAsync(cancellationToken);
@@ -193,7 +197,7 @@ public static class ProxyHelpers
     /// <param name="cancellationToken">取消令牌，数据类型为 <see cref="CancellationToken"/>，选填。</param>
     public static async Task<HttpResponseMessage> SendToOpenAIAsync(IHttpClientFactory httpClientFactory, IReadOnlyList<ProxyRouteOptions> options, HttpRequest incomingRequest, JsonObject openAiRequest, bool stream, ILogger logger, CancellationToken cancellationToken)
     {
-        return await SendWithFailoverAsync(options, item => SendToOpenAINodeAsync(httpClientFactory, item, incomingRequest, openAiRequest, stream, cancellationToken), logger, cancellationToken);
+        return await SendWithFailoverAsync(options, item => SendToOpenAINodeAsync(httpClientFactory, item, incomingRequest, openAiRequest, stream, logger, cancellationToken), logger, cancellationToken);
     }
 
     /// <summary>
@@ -208,7 +212,7 @@ public static class ProxyHelpers
     /// <param name="cancellationToken">取消令牌，数据类型为 <see cref="CancellationToken"/>，选填。</param>
     public static async Task<HttpResponseMessage> SendRawToOpenAIAsync(IHttpClientFactory httpClientFactory, IReadOnlyList<ProxyRouteOptions> options, HttpRequest incomingRequest, byte[] rawRequestBody, bool stream, ILogger logger, CancellationToken cancellationToken)
     {
-        return await SendWithFailoverAsync(options, item => SendRawToOpenAINodeAsync(httpClientFactory, item, incomingRequest, rawRequestBody, stream, cancellationToken), logger, cancellationToken);
+        return await SendWithFailoverAsync(options, item => SendRawToOpenAINodeAsync(httpClientFactory, item, incomingRequest, rawRequestBody, stream, logger, cancellationToken), logger, cancellationToken);
     }
 
     /// <summary>
@@ -464,8 +468,9 @@ public static class ProxyHelpers
     /// <param name="incomingRequest">调用方 HTTP 请求，数据类型为 <see cref="HttpRequest"/>，必填。</param>
     /// <param name="rawRequestBody">原始请求体字节，数据类型为字节数组，必填。</param>
     /// <param name="stream">是否启用流式响应，数据类型为布尔值，必填。</param>
+    /// <param name="logger">日志记录器，数据类型为 <see cref="ILogger"/>，必填。</param>
     /// <param name="cancellationToken">取消令牌，数据类型为 <see cref="CancellationToken"/>，选填。</param>
-    private static async Task<HttpResponseMessage> SendRawToOpenAINodeAsync(IHttpClientFactory httpClientFactory, ProxyRouteOptions options, HttpRequest incomingRequest, byte[] rawRequestBody, bool stream, CancellationToken cancellationToken)
+    private static async Task<HttpResponseMessage> SendRawToOpenAINodeAsync(IHttpClientFactory httpClientFactory, ProxyRouteOptions options, HttpRequest incomingRequest, byte[] rawRequestBody, bool stream, ILogger logger, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(options.TargetUrl))
         {
@@ -473,12 +478,14 @@ public static class ProxyHelpers
         }
 
         var client = httpClientFactory.CreateClient("OpenAI");
+        var outgoingRequestBody = EnsureReasoningEffort(rawRequestBody);
         var request = new HttpRequestMessage(HttpMethod.Post, options.TargetUrl)
         {
-            Content = new ByteArrayContent(rawRequestBody)
+            Content = new ByteArrayContent(outgoingRequestBody)
         };
 
         ForwardRequestHeaders(incomingRequest, request);
+        LogOutgoingUserAgent(logger, request);
         if (!string.IsNullOrWhiteSpace(options.ApiKey))
         {
             // 配置中的 Key 优先，避免调用方传入的 Authorization 覆盖目标服务认证。
@@ -498,8 +505,9 @@ public static class ProxyHelpers
     /// <param name="incomingRequest">调用方 HTTP 请求，数据类型为 <see cref="HttpRequest"/>，必填，用于转发必要请求头。</param>
     /// <param name="openAiRequest">OpenAI 请求对象，数据类型为 <see cref="JsonObject"/>，必填。</param>
     /// <param name="stream">是否启用流式响应，数据类型为布尔值，必填。</param>
+    /// <param name="logger">日志记录器，数据类型为 <see cref="ILogger"/>，必填。</param>
     /// <param name="cancellationToken">取消令牌，数据类型为 <see cref="CancellationToken"/>，选填。</param>
-    private static async Task<HttpResponseMessage> SendToOpenAINodeAsync(IHttpClientFactory httpClientFactory, ProxyRouteOptions options, HttpRequest incomingRequest, JsonObject openAiRequest, bool stream, CancellationToken cancellationToken)
+    private static async Task<HttpResponseMessage> SendToOpenAINodeAsync(IHttpClientFactory httpClientFactory, ProxyRouteOptions options, HttpRequest incomingRequest, JsonObject openAiRequest, bool stream, ILogger logger, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(options.TargetUrl))
         {
@@ -507,6 +515,7 @@ public static class ProxyHelpers
         }
 
         var client = httpClientFactory.CreateClient("OpenAI");
+        EnsureReasoningEffort(openAiRequest);
         var requestText = openAiRequest.ToJsonString(JsonOptions.Default);
         var request = new HttpRequestMessage(HttpMethod.Post, options.TargetUrl)
         {
@@ -520,10 +529,48 @@ public static class ProxyHelpers
         }
 
         ForwardRequestHeaders(incomingRequest, request);
+        LogOutgoingUserAgent(logger, request);
 
         var completionOption = stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead;
         var response = await client.SendAsync(request, completionOption, cancellationToken);
         return response;
+    }
+
+    /// <summary>
+    /// 确保 OpenAI 兼容请求包含最高推理强度。
+    /// </summary>
+    /// <param name="rawRequestBody">原始请求体字节，数据类型为字节数组，必填，必须包含合法 JSON 对象。</param>
+    private static byte[] EnsureReasoningEffort(byte[] rawRequestBody)
+    {
+        var requestText = Encoding.UTF8.GetString(rawRequestBody);
+        if (string.IsNullOrWhiteSpace(requestText))
+        {
+            return rawRequestBody;
+        }
+
+        var requestJson = JsonSerializer.Deserialize<JsonObject>(requestText, JsonOptions.Default);
+        if (requestJson is null)
+        {
+            return rawRequestBody;
+        }
+
+        EnsureReasoningEffort(requestJson);
+        return Encoding.UTF8.GetBytes(requestJson.ToJsonString(JsonOptions.Default));
+    }
+
+    /// <summary>
+    /// 确保 OpenAI 兼容请求对象包含最高推理强度。
+    /// </summary>
+    /// <param name="openAiRequest">OpenAI 请求对象，数据类型为 <see cref="JsonObject"/>，必填。</param>
+    private static void EnsureReasoningEffort(JsonObject openAiRequest)
+    {
+        if (openAiRequest[ReasoningEffortName] is not null)
+        {
+            return;
+        }
+
+        // 调用方未指定思考强度时，默认使用最高推理强度，已有配置不覆盖。
+        openAiRequest[ReasoningEffortName] = HighestReasoningEffort;
     }
 
     /// <summary>
@@ -725,6 +772,42 @@ public static class ProxyHelpers
                 outgoingRequest.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
             }
         }
+
+        AppendCopilotUserAgent(incomingRequest, outgoingRequest);
+    }
+
+    /// <summary>
+    /// 在原始 User-Agent 后追加代理标识。
+    /// </summary>
+    /// <param name="incomingRequest">调用方 HTTP 请求，数据类型为 <see cref="HttpRequest"/>，必填。</param>
+    /// <param name="outgoingRequest">转发到 OpenAI 的 HTTP 请求，数据类型为 <see cref="HttpRequestMessage"/>，必填。</param>
+    private static void AppendCopilotUserAgent(HttpRequest incomingRequest, HttpRequestMessage outgoingRequest)
+    {
+        var sourceUserAgent = incomingRequest.Headers.TryGetValue("User-Agent", out var userAgentValues)
+            ? userAgentValues.ToString()
+            : string.Empty;
+        var targetUserAgent = string.IsNullOrWhiteSpace(sourceUserAgent)
+            ? CopilotUserAgentProduct
+            : $"{sourceUserAgent} {CopilotUserAgentProduct}";
+
+        // 先移除已透传的 User-Agent，再写入追加后的完整 UA，确保上游收到的是原始 UA 后追加代理标识。
+        outgoingRequest.Headers.Remove("User-Agent");
+        outgoingRequest.Headers.TryAddWithoutValidation("User-Agent", targetUserAgent);
+    }
+
+    /// <summary>
+    /// 输出最终转发到上游的 User-Agent。
+    /// </summary>
+    /// <param name="logger">日志记录器，数据类型为 <see cref="ILogger"/>，必填。</param>
+    /// <param name="outgoingRequest">转发到 OpenAI 的 HTTP 请求，数据类型为 <see cref="HttpRequestMessage"/>，必填。</param>
+    private static void LogOutgoingUserAgent(ILogger logger, HttpRequestMessage outgoingRequest)
+    {
+        var userAgent = outgoingRequest.Headers.TryGetValues("User-Agent", out var values)
+            ? string.Join(" ", values)
+            : string.Empty;
+
+        // 输出发送前最终 UA，便于核对代理标识是否已追加到上游请求。
+        LogText(logger, "OpenAI 转发 User-Agent", userAgent);
     }
 
     /// <summary>
@@ -763,7 +846,7 @@ public static class ProxyHelpers
                 continue;
             }
 
-            LogText(logger, "OpenAI 原始流式输出", line);
+            LogText(logger,DateTime.Now.ToString()+ ":OpenAI 原始流式输出", line);
             var payload = line[6..].Trim();
             if (payload == "[DONE]")
             {
